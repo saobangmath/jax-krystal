@@ -2,9 +2,10 @@
 
 One outer iteration (``Pipeline.step``) has three stages:
 
-1. **Implement** — run ST with frozen flows; count how often each level is visited.
+1. **Implement** — run ST with frozen flows / β; count how often each level is visited.
 2. **Tune weight** — update ladder weights ``λ`` from those visit counts.
-3. **Learn flow** — fit ``φ_{i→i+1}`` on the particles currently at level ``i``.
+3. **Learn flow** — fit ``φ_{i→i+1}`` and the annealing schedule ``β`` jointly
+   by reverse KL on particles at each source level (particles treated as fixed).
 
 Where things live:
 
@@ -54,6 +55,7 @@ from krystal.tempering.constants import (
 )
 from krystal.tempering.context import LogProbFn, STContext, SweepInputs
 from krystal.tempering.kernels import st_sweep
+from krystal.tempering.schedules import betas_from_logits
 from krystal.tempering.state import LocalCovState, PipelineState
 from krystal.transport.base import Transformation
 from krystal.utils import MetricTracker
@@ -70,9 +72,11 @@ class Pipeline:
     flow:
         Invertible map with ``init`` / ``forward`` / ``inverse`` (e.g. ``NICE``).
     log_prob:
-        ``log_prob(level, x) -> Array`` unnormalized log-density for level
-        ``level`` (Python ``int`` or scalar array). ``x`` may be batched
-        ``(n, dim)``; return shape ``(n,)``.
+        ``log_prob(beta, x) -> Array`` unnormalized log-density at annealing
+        parameter ``beta`` (scalar array). ``x`` may be batched ``(n, dim)``;
+        return shape ``(n,)``. Typical geometric bridge::
+
+            log_prob(β, x) = (1 - β) log π₀(x) + β log π(x)
     n_inner:
         ST sweeps inside each ``implement`` call.
     n_local:
@@ -81,10 +85,10 @@ class Pipeline:
         covariance ``Σ`` on :class:`PipelineState` (``Σ = I`` until
         ``update_local_cov``).
     lr:
-        Adam learning rate for ``learn_flow``.
+        Adam learning rate for ``learn_flow`` (flows and ``beta_logits``).
     learn_steps:
-        Joint gradient steps per ``learn_flow`` call; each updates every edge
-        that has particles at its source level.
+        Joint gradient steps per ``learn_flow`` call; each updates every active
+        edge flow and the shared annealing schedule ``β``.
     eta:
         Damping for ``log λ`` updates from occupancy.
     """
@@ -126,6 +130,9 @@ class Pipeline:
             for i in range(self.n_edges)
         ]
         opt_states = [self._optimizer.init(p) for p in flow_params]
+        # Zeros → uniform spacings → linear β schedule on [0, 1].
+        beta_logits = jnp.zeros(self.n_edges, dtype=x0.dtype)
+        beta_opt_state = self._optimizer.init(beta_logits)
         dim = x0.shape[1]
         return PipelineState(
             x=x0,
@@ -134,13 +141,20 @@ class Pipeline:
             directions=jnp.ones(n_particles, dtype=jnp.int32),
             flow_params=flow_params,
             log_lambda=jnp.zeros(self.n_levels),
+            beta_logits=beta_logits,
             key=keys[-1],
             opt_states=opt_states,
+            beta_opt_state=beta_opt_state,
             level_counts=jnp.zeros(self.n_levels, dtype=jnp.int32),
             local_cov=LocalCovState.init(self.n_levels, dim, dtype=x0.dtype),
             jump_attempts=jnp.zeros(self.n_edges, dtype=jnp.int32),
             jump_accepts=jnp.zeros(self.n_edges, dtype=jnp.int32),
         )
+
+    @staticmethod
+    def betas(state: PipelineState) -> Array:
+        """Monotone annealing schedule ``β`` derived from ``state.beta_logits``."""
+        return betas_from_logits(state.beta_logits)
 
     def _stack_flow_params(self, flow_params: list[Any]) -> Any:
         """Stack per-edge params into one pytree with a leading edge axis.
@@ -159,12 +173,17 @@ class Pipeline:
         )
 
     def _sweep_inputs(
-        self, flow_params: list[Any], log_lambda: Array, local_cov: Array
+        self,
+        flow_params: list[Any],
+        log_lambda: Array,
+        beta_logits: Array,
+        local_cov: Array,
     ) -> SweepInputs:
         """Snapshot changing arrays for one ``implement``; derive ``chol(Σ)``."""
         return SweepInputs(
             stacked_params=self._stack_flow_params(flow_params),
             log_lambda=log_lambda,
+            betas=betas_from_logits(beta_logits),
             cov_chols=jnp.linalg.cholesky(local_cov),
         )
 
@@ -176,6 +195,7 @@ class Pipeline:
         directions: Array,
         flow_params: list[Any],
         log_lambda: Array,
+        beta_logits: Array,
         local_cov: Array,
     ) -> tuple[Key, Array, Array, Array, Array, Array, Array]:
         """Scan ``st_sweep`` for ``n_inner`` sweeps (pure function of its inputs).
@@ -186,7 +206,7 @@ class Pipeline:
         jump arrays sum per-edge attempts/accepts ``(n_edges,)``.
         """
         ctx = self._st_context()
-        sweep = self._sweep_inputs(flow_params, log_lambda, local_cov)
+        sweep = self._sweep_inputs(flow_params, log_lambda, beta_logits, local_cov)
 
         def one_sweep(carry, _):
             key, x, levels, directions = carry
@@ -225,6 +245,7 @@ class Pipeline:
                 state.directions,
                 state.flow_params,
                 state.log_lambda,
+                state.beta_logits,
                 state.local_cov.cov,
             )
         )
@@ -313,14 +334,17 @@ class Pipeline:
         *,
         progress: bool = False,
     ) -> PipelineState:
-        """Fit all edge flows jointly with reverse KL on particles at each source level.
+        """Fit edge flows and ``β`` jointly by reverse KL (particles fixed).
 
         Each of the ``learn_steps`` steps takes one gradient of the *sum* of the
-        per-edge losses, then applies Adam only to edges that have particles.
-        Inactive edges keep their params and optimizer state untouched.
+        per-edge losses w.r.t. active flow params and ``beta_logits``, then
+        applies Adam. Inactive edges keep their params and optimizer state
+        untouched. Endpoints stay pinned at ``β₀=0``, ``β_{T-1}=1``.
         """
         flow_params = list(state.flow_params)
         opt_states = list(state.opt_states)
+        beta_logits = state.beta_logits
+        beta_opt_state = state.beta_opt_state
 
         active: list[int] = []
         batches: list[Array] = []
@@ -332,12 +356,15 @@ class Pipeline:
         if not active:
             return state
 
-        def total_loss(params_list: list[Any]) -> Array:
+        def total_loss(params_list: list[Any], logits: Array) -> Array:
+            betas = betas_from_logits(logits)
             total = jnp.zeros(())
             for edge, params, batch in zip(active, params_list, batches):
                 y, log_det = self.flow.forward(params, batch)
                 total = total + jnp.mean(
-                    self.log_prob(edge, batch) - self.log_prob(edge + 1, y) - log_det
+                    self.log_prob(betas[edge], batch)
+                    - self.log_prob(betas[edge + 1], y)
+                    - log_det
                 )
             return total
 
@@ -348,17 +375,29 @@ class Pipeline:
             else tqdm(range(self.learn_steps), desc="learn_flow", leave=False)
         )
         for _ in steps:
-            grads = grad(total_loss)(params_list)
+            grads_params, grad_logits = grad(total_loss, argnums=(0, 1))(
+                params_list, beta_logits
+            )
             for i, edge in enumerate(active):
                 updates, opt_states[edge] = self._optimizer.update(
-                    grads[i], opt_states[edge], params_list[i]
+                    grads_params[i], opt_states[edge], params_list[i]
                 )
                 params_list[i] = optax.apply_updates(params_list[i], updates)
+            logit_updates, beta_opt_state = self._optimizer.update(
+                grad_logits, beta_opt_state, beta_logits
+            )
+            beta_logits = optax.apply_updates(beta_logits, logit_updates)
 
         for edge, params in zip(active, params_list):
             flow_params[edge] = params
 
-        return replace(state, flow_params=flow_params, opt_states=opt_states)
+        return replace(
+            state,
+            flow_params=flow_params,
+            opt_states=opt_states,
+            beta_logits=beta_logits,
+            beta_opt_state=beta_opt_state,
+        )
 
     def step(
         self,
@@ -386,10 +425,11 @@ class Pipeline:
         """Bootstrap from ``key`` / ``x0``, then repeat ``step`` for ``n_iterations``.
 
         Equivalent to ``init_state`` then the outer train loop. Afterwards
-        ``state.flow_params`` / ``state.log_lambda`` are trained. Pass a list
-        as ``history`` to append per-iter ``occupancy``, ``log_lambda``, and
-        ``edge_accept_rate``. Pass ``metrics`` to accumulate edge jump
-        acceptance across outer iterations.
+        ``state.flow_params`` / ``state.log_lambda`` / ``state.beta_logits``
+        are trained. Pass a list as ``history`` to append per-iter
+        ``occupancy``, ``log_lambda``, ``betas``, and ``edge_accept_rate``.
+        Pass ``metrics`` to accumulate edge jump acceptance across outer
+        iterations.
         """
         if n_iterations < 0:
             raise ValueError("n_iterations must be >= 0")
@@ -416,6 +456,7 @@ class Pipeline:
                     {
                         "occupancy": state.level_counts / total,
                         "log_lambda": state.log_lambda,
+                        "betas": betas_from_logits(state.beta_logits),
                         "edge_accept_rate": state.jump_accepts / attempts,
                     }
                 )

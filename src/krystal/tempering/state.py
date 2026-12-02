@@ -72,11 +72,17 @@ class PipelineState:
     log_lambda: Array
     """Log tempering weights, shape ``(n_levels,)``."""
 
+    beta_logits: Array
+    """Unconstrained β spacings, shape ``(n_levels - 1,)``; see ``betas_from_logits``."""
+
     key: Key
     """JAX PRNG key (``jax.random.Key`` / ``jax.random.key``)."""
 
     opt_states: list[Any]
     """Optax state per edge."""
+
+    beta_opt_state: Any
+    """Optax state for ``beta_logits``."""
 
     level_counts: Array
     """Visit counts from the last ``implement`` call, shape ``(n_levels,)``."""
@@ -97,8 +103,10 @@ class PipelineState:
             self.directions,
             self.flow_params,
             self.log_lambda,
+            self.beta_logits,
             self.key,
             self.opt_states,
+            self.beta_opt_state,
             self.level_counts,
             self.local_cov,
             self.jump_attempts,

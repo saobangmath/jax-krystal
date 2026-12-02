@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import pytest
 from jax import random
 
-from krystal.tempering import Pipeline, PipelineState
+from krystal.tempering import Pipeline, PipelineState, betas_from_logits
 from krystal.tempering.kernels import ladder_jump
 from krystal.transport import NICE
 from krystal.utils import MetricTracker
@@ -21,14 +21,13 @@ def _gaussian_log_prob(x, mean, var):
     )
 
 
-def _annealed_log_prob(n_levels: int, target_mean: float = 2.0, target_var: float = 0.5):
-    """Geometric bridge between N(0, I) and N(m, v I)."""
+def _annealed_log_prob(target_mean: float = 2.0, target_var: float = 0.5):
+    """Geometric bridge between N(0, I) and N(m, v I) in the annealing parameter β."""
 
-    def log_prob(level: int, x):
-        mix = level / max(n_levels - 1, 1)
+    def log_prob(beta, x):
         log_easy = _gaussian_log_prob(x, 0.0, 1.0)
         log_target = _gaussian_log_prob(x, target_mean, target_var)
-        return (1.0 - mix) * log_easy + mix * log_target
+        return (1.0 - beta) * log_easy + beta * log_target
 
     return log_prob
 
@@ -38,7 +37,7 @@ def _tiny_pipeline(**kwargs) -> Pipeline:
     defaults = dict(
         n_levels=n_levels,
         flow=NICE(dim=2, n_layers=2, hidden_dims=(8,)),
-        log_prob=_annealed_log_prob(n_levels),
+        log_prob=_annealed_log_prob(),
         n_inner=5,
         learn_steps=1,
         lr=1e-2,
@@ -83,6 +82,12 @@ def test_init_state_at_level_zero():
     assert state.jump_accepts.shape == (pipe.n_edges,)
     assert jnp.all(state.jump_attempts == 0)
     assert jnp.all(state.jump_accepts == 0)
+    assert state.beta_logits.shape == (pipe.n_edges,)
+    betas = Pipeline.betas(state)
+    assert betas.shape == (pipe.n_levels,)
+    assert jnp.isclose(betas[0], 0.0)
+    assert jnp.isclose(betas[-1], 1.0)
+    assert jnp.allclose(betas, jnp.linspace(0.0, 1.0, pipe.n_levels))
 
 
 def test_implement_updates_counts_and_preserves_shape():
@@ -121,9 +126,16 @@ def test_learn_flow_runs_when_particles_at_level_zero():
     state = pipe.init_state(random.PRNGKey(1), random.normal(key, (16, 2)))
     # All at level 0 → edge 0 should update (Flax params pytree).
     leaf_before = jax.tree_util.tree_leaves(state.flow_params[0])[0]
+    logits_before = state.beta_logits
     state = pipe.learn_flow(state)
     leaf_after = jax.tree_util.tree_leaves(state.flow_params[0])[0]
     assert not jnp.allclose(leaf_before, leaf_after)
+    # Reverse KL also moves the shared annealing schedule.
+    assert not jnp.allclose(state.beta_logits, logits_before)
+    betas = betas_from_logits(state.beta_logits)
+    assert jnp.isclose(betas[0], 0.0)
+    assert jnp.isclose(betas[-1], 1.0)
+    assert jnp.all(jnp.diff(betas) > 0.0)
 
 
 def test_step_and_short_run_smoke():
@@ -146,6 +158,7 @@ def test_step_and_short_run_smoke():
     assert state.x.shape == (8, 2)
     assert len(history) == 2
     assert history[0]["occupancy"].shape == (pipe.n_levels,)
+    assert history[0]["betas"].shape == (pipe.n_levels,)
     assert history[0]["edge_accept_rate"].shape == (pipe.n_edges,)
     assert len(state.flow_params) == pipe.n_edges
     assert metrics.edge_attempts.shape == (pipe.n_edges,)
@@ -203,7 +216,9 @@ def test_lifted_jump_flips_at_hot_boundary():
     state = replace(state, directions=-jnp.ones(4, dtype=jnp.int32))
     # One jump attempt from the boundary downward → all should flip to +1, stay at 0.
     ctx = pipe._st_context()
-    sweep = pipe._sweep_inputs(state.flow_params, state.log_lambda, state.local_cov.cov)
+    sweep = pipe._sweep_inputs(
+        state.flow_params, state.log_lambda, state.beta_logits, state.local_cov.cov
+    )
     keys = random.split(random.PRNGKey(2), 4)
 
     def one(k, x, level, direction):
