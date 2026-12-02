@@ -13,6 +13,26 @@ from jax.tree_util import register_pytree_node_class
 
 @register_pytree_node_class
 @dataclass
+class Trainable:
+    """A learnable pytree paired with its Optax optimizer state."""
+
+    params: Any
+    """Parameter pytree (e.g. flow weights or ``beta_logits``)."""
+
+    opt_state: Any
+    """Optax state matching ``params``."""
+
+    def tree_flatten(self):
+        return (self.params, self.opt_state), None
+
+    @classmethod
+    def tree_unflatten(cls, aux_data, children):
+        del aux_data
+        return cls(*children)
+
+
+@register_pytree_node_class
+@dataclass
 class LocalCovState:
     """Per-level Welford stats and the derived RW proposal covariance.
 
@@ -66,23 +86,17 @@ class PipelineState:
     directions: Array
     """Persistent direction ``V ∈ {+1, -1}`` per particle, shape ``(n_particles,)``."""
 
-    flow_params: list[Any]
-    """Parameters for each edge ``i → i+1`` (length ``n_levels - 1``)."""
+    flows: list[Trainable]
+    """Per-edge flow ``Trainable`` (params + opt state), length ``n_levels - 1``."""
+
+    schedule: Trainable
+    """Annealing-schedule ``Trainable``; ``params`` are ``beta_logits`` ``(n_edges,)``."""
 
     log_lambda: Array
     """Log tempering weights, shape ``(n_levels,)``."""
 
-    beta_logits: Array
-    """Unconstrained β spacings, shape ``(n_levels - 1,)``; see ``betas_from_logits``."""
-
     key: Key
     """JAX PRNG key (``jax.random.Key`` / ``jax.random.key``)."""
-
-    opt_states: list[Any]
-    """Optax state per edge."""
-
-    beta_opt_state: Any
-    """Optax state for ``beta_logits``."""
 
     level_counts: Array
     """Visit counts from the last ``implement`` call, shape ``(n_levels,)``."""
@@ -101,12 +115,10 @@ class PipelineState:
             self.x,
             self.levels,
             self.directions,
-            self.flow_params,
+            self.flows,
+            self.schedule,
             self.log_lambda,
-            self.beta_logits,
             self.key,
-            self.opt_states,
-            self.beta_opt_state,
             self.level_counts,
             self.local_cov,
             self.jump_attempts,

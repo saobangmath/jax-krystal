@@ -70,7 +70,7 @@ def test_init_state_at_level_zero():
     assert jnp.all(state.levels == 0)
     assert state.directions.shape == (16,)
     assert jnp.all(state.directions == 1)
-    assert len(state.flow_params) == pipe.n_edges
+    assert len(state.flows) == pipe.n_edges
     assert state.log_lambda.shape == (pipe.n_levels,)
     assert state.local_cov.cov.shape == (pipe.n_levels, 2, 2)
     assert jnp.allclose(state.local_cov.cov[0], jnp.eye(2))
@@ -82,7 +82,7 @@ def test_init_state_at_level_zero():
     assert state.jump_accepts.shape == (pipe.n_edges,)
     assert jnp.all(state.jump_attempts == 0)
     assert jnp.all(state.jump_accepts == 0)
-    assert state.beta_logits.shape == (pipe.n_edges,)
+    assert state.schedule.params.shape == (pipe.n_edges,)
     betas = Pipeline.betas(state)
     assert betas.shape == (pipe.n_levels,)
     assert jnp.isclose(betas[0], 0.0)
@@ -125,14 +125,14 @@ def test_learn_flow_runs_when_particles_at_level_zero():
     key = random.PRNGKey(0)
     state = pipe.init_state(random.PRNGKey(1), random.normal(key, (16, 2)))
     # All at level 0 → edge 0 should update (Flax params pytree).
-    leaf_before = jax.tree_util.tree_leaves(state.flow_params[0])[0]
-    logits_before = state.beta_logits
+    leaf_before = jax.tree_util.tree_leaves(state.flows[0].params)[0]
+    logits_before = state.schedule.params
     state = pipe.learn_flow(state)
-    leaf_after = jax.tree_util.tree_leaves(state.flow_params[0])[0]
+    leaf_after = jax.tree_util.tree_leaves(state.flows[0].params)[0]
     assert not jnp.allclose(leaf_before, leaf_after)
     # Reverse KL also moves the shared annealing schedule.
-    assert not jnp.allclose(state.beta_logits, logits_before)
-    betas = betas_from_logits(state.beta_logits)
+    assert not jnp.allclose(state.schedule.params, logits_before)
+    betas = betas_from_logits(state.schedule.params)
     assert jnp.isclose(betas[0], 0.0)
     assert jnp.isclose(betas[-1], 1.0)
     assert jnp.all(jnp.diff(betas) > 0.0)
@@ -160,7 +160,7 @@ def test_step_and_short_run_smoke():
     assert history[0]["occupancy"].shape == (pipe.n_levels,)
     assert history[0]["betas"].shape == (pipe.n_levels,)
     assert history[0]["edge_accept_rate"].shape == (pipe.n_edges,)
-    assert len(state.flow_params) == pipe.n_edges
+    assert len(state.flows) == pipe.n_edges
     assert metrics.edge_attempts.shape == (pipe.n_edges,)
     assert jnp.all(metrics.edge_accepts <= metrics.edge_attempts)
     assert metrics.edge_accept_rates().shape == (pipe.n_edges,)
@@ -217,7 +217,7 @@ def test_lifted_jump_flips_at_hot_boundary():
     # One jump attempt from the boundary downward → all should flip to +1, stay at 0.
     ctx = pipe._st_context()
     sweep = pipe._sweep_inputs(
-        state.flow_params, state.log_lambda, state.beta_logits, state.local_cov.cov
+        state.flows, state.log_lambda, state.schedule, state.local_cov.cov
     )
     keys = random.split(random.PRNGKey(2), 4)
 

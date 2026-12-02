@@ -3,7 +3,7 @@
 from krystal.tempering.context import STContext, SweepInputs
 from krystal.tempering.pipeline import Pipeline
 from krystal.tempering.schedules import betas_from_logits, geometric, linear
-from krystal.tempering.state import LocalCovState, PipelineState
+from krystal.tempering.state import LocalCovState, PipelineState, Trainable
 
 __all__ = [
     "LocalCovState",
@@ -11,6 +11,7 @@ __all__ = [
     "PipelineState",
     "STContext",
     "SweepInputs",
+    "Trainable",
     "betas_from_logits",
     "geometric",
     "linear",
