@@ -17,6 +17,8 @@ Where things live:
 - this file — the orchestration: ``implement`` scans ``st_sweep`` over
   ``n_inner`` sweeps; ``update_local_cov`` / ``tune_weight`` / ``learn_flow``
   are the updates.
+  Optional host-side ``MetricTracker`` (``krystal.utils``) accumulates edge
+  jump acceptance across outer iterations.
 
 Ladder jumps use a **lifted / non-reversible** kernel: each particle carries a
 persistent direction ``V ∈ {+1, -1}``, always proposes ``I → I + V`` (with flow),
@@ -54,6 +56,7 @@ from krystal.tempering.context import LogProbFn, STContext, SweepInputs
 from krystal.tempering.kernels import st_sweep
 from krystal.tempering.state import LocalCovState, PipelineState
 from krystal.transport.base import Transformation
+from krystal.utils import MetricTracker
 
 
 @dataclass
@@ -133,8 +136,10 @@ class Pipeline:
             log_lambda=jnp.zeros(self.n_levels),
             key=keys[-1],
             opt_states=opt_states,
-            counts=jnp.zeros(self.n_levels, dtype=jnp.int32),
+            level_counts=jnp.zeros(self.n_levels, dtype=jnp.int32),
             local_cov=LocalCovState.init(self.n_levels, dim, dtype=x0.dtype),
+            jump_attempts=jnp.zeros(self.n_edges, dtype=jnp.int32),
+            jump_accepts=jnp.zeros(self.n_edges, dtype=jnp.int32),
         )
 
     def _stack_flow_params(self, flow_params: list[Any]) -> Any:
@@ -172,40 +177,66 @@ class Pipeline:
         flow_params: list[Any],
         log_lambda: Array,
         local_cov: Array,
-    ) -> tuple[Key, Array, Array, Array, Array]:
+    ) -> tuple[Key, Array, Array, Array, Array, Array, Array]:
         """Scan ``st_sweep`` for ``n_inner`` sweeps (pure function of its inputs).
 
-        Returns ``(key, x, levels, directions, counts)`` where ``counts`` sums
-        the per-sweep level visits, shape ``(n_levels,)``.
+        Returns
+        ``(key, x, levels, directions, level_counts, jump_attempts, jump_accepts)``
+        where ``level_counts`` sums per-sweep level counts ``(n_levels,)`` and the
+        jump arrays sum per-edge attempts/accepts ``(n_edges,)``.
         """
         ctx = self._st_context()
         sweep = self._sweep_inputs(flow_params, log_lambda, local_cov)
 
         def one_sweep(carry, _):
             key, x, levels, directions = carry
-            key, x, levels, directions, visits = st_sweep(
-                key, x, levels, directions, ctx, sweep
+            key, x, levels, directions, level_counts, edge_attempts, edge_accepts = (
+                st_sweep(key, x, levels, directions, ctx, sweep)
             )
-            return (key, x, levels, directions), visits
+            return (
+                (key, x, levels, directions),
+                (level_counts, edge_attempts, edge_accepts),
+            )
 
-        (key, x, levels, directions), visits = lax.scan(
+        (key, x, levels, directions), (
+            level_counts,
+            edge_attempts,
+            edge_accepts,
+        ) = lax.scan(
             one_sweep, (key, x, levels, directions), None, length=self.n_inner
         )
-        return key, x, levels, directions, visits.sum(axis=0)
+        return (
+            key,
+            x,
+            levels,
+            directions,
+            level_counts.sum(axis=0),
+            edge_attempts.sum(axis=0),
+            edge_accepts.sum(axis=0),
+        )
 
     def implement(self, state: PipelineState) -> PipelineState:
-        """Run lifted ST with frozen flows; accumulate level occupancy."""
-        key, x, levels, directions, counts = self._run_st(
-            state.key,
-            state.x,
-            state.levels,
-            state.directions,
-            state.flow_params,
-            state.log_lambda,
-            state.local_cov.cov,
+        """Run lifted ST with frozen flows; accumulate occupancy and jump stats."""
+        key, x, levels, directions, level_counts, jump_attempts, jump_accepts = (
+            self._run_st(
+                state.key,
+                state.x,
+                state.levels,
+                state.directions,
+                state.flow_params,
+                state.log_lambda,
+                state.local_cov.cov,
+            )
         )
         return replace(
-            state, x=x, levels=levels, directions=directions, key=key, counts=counts
+            state,
+            x=x,
+            levels=levels,
+            directions=directions,
+            key=key,
+            level_counts=level_counts,
+            jump_attempts=jump_attempts,
+            jump_accepts=jump_accepts,
         )
 
     def update_local_cov(self, state: PipelineState) -> PipelineState:
@@ -268,7 +299,7 @@ class Pipeline:
 
     def tune_weight(self, state: PipelineState) -> PipelineState:
         """Update ``log λ`` from occupancy counts collected in ``implement``."""
-        counts = state.counts.astype(state.log_lambda.dtype)
+        counts = state.level_counts.astype(state.log_lambda.dtype)
         # Pseudocounts avoid log(0) when a level was never visited.
         weights = counts + OCCUPANCY_PSEUDOCOUNT
         frac = weights / jnp.sum(weights)
@@ -350,15 +381,22 @@ class Pipeline:
         n_iterations: int = DEFAULT_OUTER_ITERATIONS,
         progress: bool = True,
         history: list[dict[str, Array]] | None = None,
+        metrics: MetricTracker | None = None,
     ) -> PipelineState:
         """Bootstrap from ``key`` / ``x0``, then repeat ``step`` for ``n_iterations``.
 
         Equivalent to ``init_state`` then the outer train loop. Afterwards
         ``state.flow_params`` / ``state.log_lambda`` are trained. Pass a list
-        as ``history`` to append per-iter ``occupancy`` and ``log_lambda``.
+        as ``history`` to append per-iter ``occupancy``, ``log_lambda``, and
+        ``edge_accept_rate``. Pass ``metrics`` to accumulate edge jump
+        acceptance across outer iterations.
         """
         if n_iterations < 0:
             raise ValueError("n_iterations must be >= 0")
+        if metrics is not None and metrics.n_edges != self.n_edges:
+            raise ValueError(
+                f"metrics.n_edges={metrics.n_edges} != pipeline n_edges={self.n_edges}"
+            )
         state = self.init_state(key, x0)
 
         steps = (
@@ -369,12 +407,16 @@ class Pipeline:
         for _ in steps:
             # Nested bars off: outer bar is enough during ``run``.
             state = self.step(state, progress=False)
+            if metrics is not None:
+                metrics.update(state.jump_attempts, state.jump_accepts)
             if history is not None:
-                total = jnp.maximum(state.counts.sum(), 1)
+                total = jnp.maximum(state.level_counts.sum(), 1)
+                attempts = jnp.maximum(state.jump_attempts, 1)
                 history.append(
                     {
-                        "occupancy": state.counts / total,
+                        "occupancy": state.level_counts / total,
                         "log_lambda": state.log_lambda,
+                        "edge_accept_rate": state.jump_accepts / attempts,
                     }
                 )
         return state

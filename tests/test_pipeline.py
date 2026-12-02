@@ -10,6 +10,7 @@ from jax import random
 from krystal.tempering import Pipeline, PipelineState
 from krystal.tempering.kernels import ladder_jump
 from krystal.transport import NICE
+from krystal.utils import MetricTracker
 
 
 def _gaussian_log_prob(x, mean, var):
@@ -78,6 +79,10 @@ def test_init_state_at_level_zero():
     assert jnp.allclose(state.local_cov.n, 0.0)
     assert state.local_cov.mean.shape == (pipe.n_levels, 2)
     assert state.local_cov.m2.shape == (pipe.n_levels, 2, 2)
+    assert state.jump_attempts.shape == (pipe.n_edges,)
+    assert state.jump_accepts.shape == (pipe.n_edges,)
+    assert jnp.all(state.jump_attempts == 0)
+    assert jnp.all(state.jump_accepts == 0)
 
 
 def test_implement_updates_counts_and_preserves_shape():
@@ -87,11 +92,15 @@ def test_implement_updates_counts_and_preserves_shape():
     state = pipe.init_state(random.PRNGKey(1), x0)
     state = pipe.implement(state)
     assert state.x.shape == (12, 2)
-    assert state.counts.shape == (pipe.n_levels,)
-    assert int(state.counts.sum()) == 12 * pipe.n_inner
+    assert state.level_counts.shape == (pipe.n_levels,)
+    assert int(state.level_counts.sum()) == 12 * pipe.n_inner
     assert jnp.all((state.levels >= 0) & (state.levels < pipe.n_levels))
     assert state.directions.shape == (12,)
     assert jnp.all((state.directions == 1) | (state.directions == -1))
+    assert state.jump_attempts.shape == (pipe.n_edges,)
+    assert state.jump_accepts.shape == (pipe.n_edges,)
+    assert int(state.jump_attempts.sum()) <= 12 * pipe.n_inner
+    assert jnp.all(state.jump_accepts <= state.jump_attempts)
 
 
 def test_tune_weight_changes_log_lambda():
@@ -123,13 +132,25 @@ def test_step_and_short_run_smoke():
     x0 = random.normal(key, (8, 2))
     state = pipe.init_state(random.PRNGKey(1), x0)
     state = pipe.step(state)
-    assert state.counts.sum() > 0
+    assert state.level_counts.sum() > 0
     history: list = []
-    state = pipe.run(random.PRNGKey(2), x0, n_iterations=2, progress=False, history=history)
+    metrics = MetricTracker(n_edges=pipe.n_edges)
+    state = pipe.run(
+        random.PRNGKey(2),
+        x0,
+        n_iterations=2,
+        progress=False,
+        history=history,
+        metrics=metrics,
+    )
     assert state.x.shape == (8, 2)
     assert len(history) == 2
     assert history[0]["occupancy"].shape == (pipe.n_levels,)
+    assert history[0]["edge_accept_rate"].shape == (pipe.n_edges,)
     assert len(state.flow_params) == pipe.n_edges
+    assert metrics.edge_attempts.shape == (pipe.n_edges,)
+    assert jnp.all(metrics.edge_accepts <= metrics.edge_attempts)
+    assert metrics.edge_accept_rates().shape == (pipe.n_edges,)
 
 
 def test_step_refreshes_local_cov_from_particles():
@@ -159,14 +180,14 @@ def test_vmap_implement_parallel_collect():
 
     def collect(k):
         out = pipe.implement(replace(state, key=k))
-        return out.x, out.levels, out.directions, out.counts
+        return out.x, out.levels, out.directions, out.level_counts
 
-    xs, levels, directions, counts = jax.jit(jax.vmap(collect))(keys)
+    xs, levels, directions, level_counts = jax.jit(jax.vmap(collect))(keys)
     assert xs.shape == (n_replicas, 10, 2)
     assert levels.shape == (n_replicas, 10)
     assert directions.shape == (n_replicas, 10)
-    assert counts.shape == (n_replicas, pipe.n_levels)
-    assert int(counts.sum()) == n_replicas * 10 * pipe.n_inner
+    assert level_counts.shape == (n_replicas, pipe.n_levels)
+    assert int(level_counts.sum()) == n_replicas * 10 * pipe.n_inner
     assert jnp.all((levels >= 0) & (levels < pipe.n_levels))
     assert jnp.all((directions == 1) | (directions == -1))
     # Shared start + different keys → not all replicas identical.
@@ -188,12 +209,14 @@ def test_lifted_jump_flips_at_hot_boundary():
     def one(k, x, level, direction):
         return ladder_jump(k, x, level, direction, ctx, sweep)
 
-    xs, levels, directions = jax.vmap(one)(
+    xs, levels, directions, accept, edge, attempted = jax.vmap(one)(
         keys, state.x, state.levels, state.directions
     )
     assert jnp.all(levels == 0)
     assert jnp.all(directions == 1)
     assert jnp.allclose(xs, state.x)
+    assert jnp.all(accept == 0)
+    assert jnp.all(attempted == 0)
 
 
 def test_update_local_cov_estimates_correlation():
@@ -243,4 +266,16 @@ def test_run_zero_iterations_returns_init_state():
     # Collect / implement should still run from the untrained state.
     state = pipe.implement(state)
     assert state.x.shape == (8, 2)
-    assert int(state.counts.sum()) == 8 * pipe.n_inner
+    assert int(state.level_counts.sum()) == 8 * pipe.n_inner
+
+
+def test_metric_tracker_accumulates_edge_accept_rates():
+    tracker = MetricTracker(n_edges=2)
+    tracker.update(jnp.array([10, 0]), jnp.array([4, 0]))
+    tracker.update(jnp.array([5, 8]), jnp.array([1, 2]))
+    rates = tracker.edge_accept_rates()
+    assert jnp.isclose(rates[0], 5.0 / 15.0)
+    assert jnp.isclose(rates[1], 2.0 / 8.0)
+    tracker.reset()
+    assert jnp.allclose(tracker.edge_attempts, 0.0)
+    assert jnp.allclose(tracker.edge_accept_rates(), 0.0)
