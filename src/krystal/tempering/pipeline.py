@@ -2,10 +2,11 @@
 
 One outer iteration (``Pipeline.step``) has three stages:
 
-1. **Implement** — run ST with frozen flows / β; count how often each level is visited.
+1. **Implement** — run ST with frozen flows / β; count level visits and jump AR.
 2. **Tune weight** — update ladder weights ``λ`` from those visit counts.
-3. **Learn flow** — fit ``φ_{i→i+1}`` and the annealing schedule ``β`` jointly
-   by reverse KL on particles at each source level (particles treated as fixed).
+3. **Tune schedule** — shrink the worst-AR edge by moving a free ``β`` to the
+   midpoint of that edge (endpoints stay pinned at 0 and 1).
+4. **Learn flow** — fit ``φ_{i→i+1}`` by reverse KL (particles and ``β`` fixed).
 
 Where things live:
 
@@ -55,7 +56,7 @@ from krystal.tempering.constants import (
 )
 from krystal.tempering.context import LogProbFn, STContext, SweepInputs
 from krystal.tempering.kernels import st_sweep
-from krystal.tempering.schedules import betas_from_logits
+from krystal.tempering.schedules import betas_from_logits, logits_from_betas
 from krystal.tempering.state import LocalCovState, PipelineState, Trainable
 from krystal.transport.base import Transformation
 from krystal.utils import MetricTracker
@@ -85,10 +86,11 @@ class Pipeline:
         covariance ``Σ`` on :class:`PipelineState` (``Σ = I`` until
         ``update_local_cov``).
     lr:
-        Adam learning rate for ``learn_flow`` (edge flows and schedule).
+        Adam learning rate for ``learn_flow`` (edge flows only).
     learn_steps:
-        Joint gradient steps per ``learn_flow`` call; each updates every active
-        edge flow and the shared annealing schedule ``β``.
+        Gradient steps per ``learn_flow`` call; each updates every active edge
+        flow. The annealing schedule ``β`` is adjusted separately in
+        ``tune_schedule`` from jump acceptance rates.
     eta:
         Damping for ``log λ`` updates from occupancy.
     """
@@ -329,23 +331,53 @@ class Pipeline:
         log_lambda = log_lambda - jnp.mean(log_lambda)
         return replace(state, log_lambda=log_lambda)
 
+    def tune_schedule(self, state: PipelineState) -> PipelineState:
+        """Shrink the worst jump-acceptance edge by a midpoint ``β`` move.
+
+        Using per-edge rates from the last ``implement``, find
+        ``i = argmin AR(i → i+1)`` among edges with at least one attempt. Then:
+
+        - if ``i == 0`` (cannot move ``β₀``): ``β₁ ← (β₀ + β₁) / 2``
+        - otherwise: ``βᵢ ← (βᵢ + βᵢ₊₁) / 2``
+
+        Endpoints stay pinned at ``0`` and ``1``. No-op if every edge had zero
+        attempts. Schedule Adam state is left unchanged (``β`` is not trained
+        by reverse KL).
+        """
+        attempts = state.jump_attempts
+        accepts = state.jump_accepts
+        if not bool(jnp.any(attempts > 0)):
+            return state
+
+        rates = accepts / jnp.maximum(attempts, 1)
+        rates = jnp.where(attempts > 0, rates, jnp.inf)
+        worst = jnp.argmin(rates)
+
+        betas = betas_from_logits(state.schedule.params)
+        mid = 0.5 * (betas[worst] + betas[worst + 1])
+        # Free endpoint of the bad edge: right if worst is 0→1, else left.
+        move_idx = jnp.where(worst == 0, worst + 1, worst)
+        betas = betas.at[move_idx].set(mid)
+        logits = logits_from_betas(betas)
+        return replace(
+            state,
+            schedule=Trainable(params=logits, opt_state=state.schedule.opt_state),
+        )
+
     def learn_flow(
         self,
         state: PipelineState,
         *,
         progress: bool = False,
     ) -> PipelineState:
-        """Fit edge flows and ``β`` jointly by reverse KL (particles fixed).
+        """Fit edge flows by reverse KL with frozen particles and ``β``.
 
         Each of the ``learn_steps`` steps takes one gradient of the *sum* of the
-        per-edge losses w.r.t. active flow params and schedule logits, then
-        applies Adam. Inactive edges keep their ``Trainable`` untouched.
-        Endpoints stay pinned at ``β₀=0``, ``β_{T-1}=1``.
+        per-edge losses w.r.t. active flow params, then applies Adam. Inactive
+        edges keep their ``Trainable`` untouched.
         """
         flows = list(state.flows)
-        schedule = state.schedule
-        beta_logits = schedule.params
-        beta_opt_state = schedule.opt_state
+        betas = betas_from_logits(state.schedule.params)
 
         active: list[int] = []
         batches: list[Array] = []
@@ -357,8 +389,7 @@ class Pipeline:
         if not active:
             return state
 
-        def total_loss(params_list: list[Any], logits: Array) -> Array:
-            betas = betas_from_logits(logits)
+        def total_loss(params_list: list[Any]) -> Array:
             total = jnp.zeros(())
             for edge, params, batch in zip(active, params_list, batches):
                 y, log_det = self.flow.forward(params, batch)
@@ -377,27 +408,17 @@ class Pipeline:
             else tqdm(range(self.learn_steps), desc="learn_flow", leave=False)
         )
         for _ in steps:
-            grads_params, grad_logits = grad(total_loss, argnums=(0, 1))(
-                params_list, beta_logits
-            )
+            grads = grad(total_loss)(params_list)
             for i in range(len(active)):
                 updates, opt_states[i] = self._optimizer.update(
-                    grads_params[i], opt_states[i], params_list[i]
+                    grads[i], opt_states[i], params_list[i]
                 )
                 params_list[i] = optax.apply_updates(params_list[i], updates)
-            logit_updates, beta_opt_state = self._optimizer.update(
-                grad_logits, beta_opt_state, beta_logits
-            )
-            beta_logits = optax.apply_updates(beta_logits, logit_updates)
 
         for edge, params, opt_state in zip(active, params_list, opt_states):
             flows[edge] = Trainable(params=params, opt_state=opt_state)
 
-        return replace(
-            state,
-            flows=flows,
-            schedule=Trainable(params=beta_logits, opt_state=beta_opt_state),
-        )
+        return replace(state, flows=flows)
 
     def step(
         self,
@@ -405,10 +426,11 @@ class Pipeline:
         *,
         progress: bool = False,
     ) -> PipelineState:
-        """One outer iteration: implement → update Σ → tune weight → learn flow."""
+        """One outer iter: implement → Σ → tune λ → tune β → learn flow."""
         state = self.implement(state)
         state = self.update_local_cov(state)
         state = self.tune_weight(state)
+        state = self.tune_schedule(state)
         state = self.learn_flow(state, progress=progress)
         return state
 

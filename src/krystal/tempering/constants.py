@@ -1,6 +1,6 @@
 """Default hyperparameters and numeric constants for the tempering pipeline."""
 
-# Outer CRAFT-ST loop: implement → tune_weight → learn_flow.
+# Outer CRAFT-ST loop: implement → tune_weight → tune_schedule → learn_flow.
 DEFAULT_OUTER_ITERATIONS = 10_000
 
 # ST sweeps inside each ``implement`` call.

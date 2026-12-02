@@ -130,12 +130,47 @@ def test_learn_flow_runs_when_particles_at_level_zero():
     state = pipe.learn_flow(state)
     leaf_after = jax.tree_util.tree_leaves(state.flows[0].params)[0]
     assert not jnp.allclose(leaf_before, leaf_after)
-    # Reverse KL also moves the shared annealing schedule.
-    assert not jnp.allclose(state.schedule.params, logits_before)
-    betas = betas_from_logits(state.schedule.params)
-    assert jnp.isclose(betas[0], 0.0)
-    assert jnp.isclose(betas[-1], 1.0)
-    assert jnp.all(jnp.diff(betas) > 0.0)
+    # β is frozen during flow training (updated only in tune_schedule).
+    assert jnp.allclose(state.schedule.params, logits_before)
+
+
+def test_tune_schedule_shrinks_worst_edge():
+    pipe = _tiny_pipeline(n_levels=4, n_inner=2)
+    key = random.PRNGKey(0)
+    state = pipe.init_state(random.PRNGKey(1), random.normal(key, (8, 2)))
+    # Fabricate AR: edge 2 → 3 is worst.
+    state = replace(
+        state,
+        jump_attempts=jnp.array([10, 10, 10], dtype=jnp.int32),
+        jump_accepts=jnp.array([8, 7, 1], dtype=jnp.int32),
+    )
+    betas_before = Pipeline.betas(state)
+    assert jnp.allclose(betas_before, jnp.linspace(0.0, 1.0, 4))
+    state = pipe.tune_schedule(state)
+    betas_after = Pipeline.betas(state)
+    # Move β₂ toward midpoint of [β₂, β₃] → gap 2→3 halves; endpoints fixed.
+    assert jnp.isclose(betas_after[0], 0.0)
+    assert jnp.isclose(betas_after[-1], 1.0)
+    assert jnp.isclose(betas_after[2], 0.5 * (betas_before[2] + betas_before[3]))
+    assert betas_after[3] - betas_after[2] < betas_before[3] - betas_before[2]
+    assert jnp.all(jnp.diff(betas_after) > 0.0)
+
+
+def test_tune_schedule_moves_beta1_when_worst_is_first_edge():
+    pipe = _tiny_pipeline(n_levels=3, n_inner=2)
+    state = pipe.init_state(random.PRNGKey(0), random.normal(random.PRNGKey(1), (8, 2)))
+    state = replace(
+        state,
+        jump_attempts=jnp.array([10, 10], dtype=jnp.int32),
+        jump_accepts=jnp.array([1, 9], dtype=jnp.int32),
+    )
+    betas_before = Pipeline.betas(state)
+    state = pipe.tune_schedule(state)
+    betas_after = Pipeline.betas(state)
+    # Cannot move β₀; move β₁ down to midpoint of [β₀, β₁].
+    assert jnp.isclose(betas_after[0], 0.0)
+    assert jnp.isclose(betas_after[1], 0.5 * (betas_before[0] + betas_before[1]))
+    assert jnp.isclose(betas_after[2], 1.0)
 
 
 def test_step_and_short_run_smoke():

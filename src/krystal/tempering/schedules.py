@@ -37,3 +37,15 @@ def betas_from_logits(logits: Array) -> Array:
     spacings = jnn.softmax(logits)
     zero = jnp.zeros((1,), dtype=logits.dtype)
     return jnp.concatenate([zero, jnp.cumsum(spacings)])
+
+
+def logits_from_betas(betas: Array) -> Array:
+    """Inverse of :func:`betas_from_logits` (up to an additive logit shift).
+
+    ``betas`` must be monotone with ``betas[0] = 0`` and ``betas[-1] = 1``.
+    Returns ``log`` of the positive spacings so that ``softmax`` recovers them.
+    """
+    spacings = jnp.diff(betas)
+    spacings = jnp.maximum(spacings, jnp.asarray(1e-12, dtype=betas.dtype))
+    spacings = spacings / jnp.sum(spacings)
+    return jnp.log(spacings)

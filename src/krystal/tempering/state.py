@@ -90,7 +90,11 @@ class PipelineState:
     """Per-edge flow ``Trainable`` (params + opt state), length ``n_levels - 1``."""
 
     schedule: Trainable
-    """Annealing-schedule ``Trainable``; ``params`` are ``beta_logits`` ``(n_edges,)``."""
+    """Annealing schedule; ``params`` are ``beta_logits`` ``(n_edges,)``.
+
+    Updated by ``tune_schedule`` from jump AR (not by Adam / reverse KL).
+    ``opt_state`` is unused for now but kept for a uniform ``Trainable`` shape.
+    """
 
     log_lambda: Array
     """Log tempering weights, shape ``(n_levels,)``."""
