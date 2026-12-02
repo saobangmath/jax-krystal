@@ -78,11 +78,17 @@ class PipelineState:
     opt_states: list[Any]
     """Optax state per edge."""
 
-    counts: Array
+    level_counts: Array
     """Visit counts from the last ``implement`` call, shape ``(n_levels,)``."""
 
     local_cov: LocalCovState
     """Welford adaptive proposal covariance (stats + derived ``Σ``)."""
+
+    jump_attempts: Array
+    """Per-edge ladder-jump attempts from the last ``implement``, shape ``(n_edges,)``."""
+
+    jump_accepts: Array
+    """Per-edge ladder-jump accepts from the last ``implement``, shape ``(n_edges,)``."""
 
     def tree_flatten(self):
         children = (
@@ -93,8 +99,10 @@ class PipelineState:
             self.log_lambda,
             self.key,
             self.opt_states,
-            self.counts,
+            self.level_counts,
             self.local_cov,
+            self.jump_attempts,
+            self.jump_accepts,
         )
         return children, None
 

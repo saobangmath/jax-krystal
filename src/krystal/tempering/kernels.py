@@ -58,7 +58,7 @@ def ladder_jump(
     direction: Array,
     ctx: STContext,
     sweep: SweepInputs,
-) -> tuple[Array, Array, Array]:
+) -> tuple[Array, Array, Array, Array, Array, Array]:
     """Lifted MH jump from ``level`` to ``level + direction``.
 
     The flow is the proposal: going up uses ``forward`` of edge ``level``,
@@ -70,7 +70,9 @@ def ladder_jump(
     On accept the particle moves and keeps its direction. On reject, or when
     the target level is off the ladder, it stays put and ``direction`` flips.
 
-    Returns ``(x, level, direction)``.
+    Returns ``(x, level, direction, accept, edge, attempted)`` where
+    ``attempted`` is false for boundary reflections (not counted toward edge
+    acceptance rates) and ``edge`` is the bridge index ``0 … n_levels-2``.
     """
     target = level + direction
     off_ladder = (target < 0) | (target > ctx.n_levels - 1)
@@ -78,6 +80,7 @@ def ladder_jump(
 
     going_up = direction > 0
     edge = jnp.where(going_up, level, target)  # bridge between level and target
+    edge = jnp.clip(edge, 0, ctx.n_levels - 2)
     params = jax.tree.map(lambda p: p[edge], sweep.stacked_params)
 
     # ``going_up`` is traced under ``vmap``, so evaluate both maps and select.
@@ -93,12 +96,20 @@ def ladder_jump(
         - ctx.log_prob(level, x[None, :])[0]
         + log_det
     )
-    accept = ~off_ladder & (jnp.log(random.uniform(key)) < log_alpha)
+    attempted = ~off_ladder
+    accept = attempted & (jnp.log(random.uniform(key)) < log_alpha)
 
     new_x = jnp.where(accept, y, x)
     new_level = jnp.where(accept, target, level)
     new_direction = jnp.where(accept, direction, -direction).astype(direction.dtype)
-    return new_x, new_level, new_direction
+    return (
+        new_x,
+        new_level,
+        new_direction,
+        accept.astype(jnp.int32),
+        edge.astype(jnp.int32),
+        attempted.astype(jnp.int32),
+    )
 
 
 def st_sweep(
@@ -108,24 +119,29 @@ def st_sweep(
     directions: Array,
     ctx: STContext,
     sweep: SweepInputs,
-) -> tuple[Key, Array, Array, Array, Array]:
+) -> tuple[Key, Array, Array, Array, Array, Array, Array]:
     """One ST sweep over all particles (``vmap`` of RW then ladder jump).
 
-    Returns ``(key, x, levels, directions, visits)`` where ``visits`` is the
-    number of particles on each level after the sweep, shape ``(n_levels,)``.
+    Returns
+    ``(key, x, levels, directions, level_counts, edge_attempts, edge_accepts)``
+    where ``level_counts`` has shape ``(n_levels,)`` and the edge counts have shape
+    ``(n_levels - 1,)``.
     """
     key, sweep_key = random.split(key)
     particle_keys = random.split(sweep_key, x.shape[0])
+    n_edges = ctx.n_levels - 1
 
     def one_particle(
         particle_key: Key, x: Array, level: Array, direction: Array
-    ) -> tuple[Array, Array, Array]:
+    ) -> tuple[Array, Array, Array, Array, Array, Array]:
         rw_key, jump_key = random.split(particle_key)
         x = rw_metropolis(rw_key, x, level, ctx, sweep)
         return ladder_jump(jump_key, x, level, direction, ctx, sweep)
 
-    x, levels, directions = jax.vmap(one_particle)(
+    x, levels, directions, accept, edge, attempted = jax.vmap(one_particle)(
         particle_keys, x, levels, directions
     )
-    visits = jnp.bincount(levels, length=ctx.n_levels)
-    return key, x, levels, directions, visits
+    level_counts = jnp.bincount(levels, length=ctx.n_levels)
+    edge_attempts = jnp.bincount(edge, weights=attempted, length=n_edges)
+    edge_accepts = jnp.bincount(edge, weights=accept, length=n_edges)
+    return key, x, levels, directions, level_counts, edge_attempts, edge_accepts
