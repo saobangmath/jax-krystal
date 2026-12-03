@@ -5,10 +5,11 @@ flax>=0.8.0
 optax>=0.2.3
 tqdm>=4.66
 
-# Experiments / notebooks (examples/bimodal_st.ipynb)
+# Experiments / notebooks
 matplotlib>=3.8
 jupyter>=1.0
 ipykernel>=6.0
+posteriordb>=0.2.0
 
 # Dev
 pytest>=8.0
