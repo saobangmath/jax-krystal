@@ -40,3 +40,6 @@ lightning_logs/
 
 *.ipynb_checkpoints/
 TODO.md
+
+# Large third-party clones
+third_party/posteriordb/
