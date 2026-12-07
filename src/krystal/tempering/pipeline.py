@@ -4,8 +4,10 @@ One outer iteration (``Pipeline.step``) has three stages:
 
 1. **Implement** — run ST with frozen flows / β; count level visits and jump AR.
 2. **Tune weight** — update ladder weights ``λ`` from those visit counts.
-3. **Tune schedule** — shrink the worst-AR edge by moving a free ``β`` to the
-   midpoint of that edge (endpoints stay pinned at 0 and 1).
+3. **Tune schedule** — shrink the worst-AR edge by blending a free ``β``
+   toward the midpoint with ``schedule_eta``; which endpoint moves is
+   chosen from adjacent-edge ARs (widen the easier neighbor; endpoints
+   stay pinned at 0 and 1).
 4. **Learn flow** — fit ``φ_{i→i+1}`` by reverse KL (particles and ``β`` fixed).
 
 Where things live:
@@ -50,6 +52,7 @@ from krystal.tempering.constants import (
     DEFAULT_LEARNING_RATE,
     DEFAULT_N_LOCAL,
     DEFAULT_OUTER_ITERATIONS,
+    DEFAULT_SCHEDULE_ETA,
     LOCAL_COV_MIN_POINTS,
     LOCAL_COV_RIDGE,
     OCCUPANCY_PSEUDOCOUNT,
@@ -93,6 +96,9 @@ class Pipeline:
         ``tune_schedule`` from jump acceptance rates.
     eta:
         Damping for ``log λ`` updates from occupancy.
+    schedule_eta:
+        Step size for ``tune_schedule`` midpoint blends
+        ``β ← (1 - schedule_eta) β + schedule_eta · midpoint``.
     """
 
     n_levels: int
@@ -103,6 +109,7 @@ class Pipeline:
     lr: float = DEFAULT_LEARNING_RATE
     learn_steps: int = DEFAULT_LEARN_STEPS
     eta: float = DEFAULT_ETA
+    schedule_eta: float = DEFAULT_SCHEDULE_ETA
     flows: tuple[Transformation, ...] = field(init=False)
     _optimizer: optax.GradientTransformation = field(init=False, repr=False)
 
@@ -113,6 +120,8 @@ class Pipeline:
             raise ValueError("n_inner must be >= 1")
         if self.learn_steps < 1:
             raise ValueError("learn_steps must be >= 1")
+        if not (0.0 < self.schedule_eta <= 1.0):
+            raise ValueError("schedule_eta must be in (0, 1]")
         self.flows = tuple(self.flow for _ in range(self.n_levels - 1))
         self._optimizer = optax.adam(self.lr)
 
@@ -332,32 +341,59 @@ class Pipeline:
         return replace(state, log_lambda=log_lambda)
 
     def tune_schedule(self, state: PipelineState) -> PipelineState:
-        """Shrink the worst jump-acceptance edge by a midpoint ``β`` move.
+        """Shrink the worst jump-acceptance edge with a damped midpoint ``β`` move.
 
         Using per-edge rates from the last ``implement``, find
-        ``i = argmin AR(i → i+1)`` among edges with at least one attempt. Then:
+        ``i = argmin AR(i → i+1)`` among edges with at least one attempt.
+        Choose which free endpoint to move from the **adjacent** edge ARs
+        (widen the easier neighbor; ``0``-attempt neighbors count as ``-inf``):
 
-        - if ``i == 0`` (cannot move ``β₀``): ``β₁ ← (β₀ + β₁) / 2``
-        - otherwise: ``βᵢ ← (βᵢ + βᵢ₊₁) / 2``
+        - if left adjacent is easier (or only left exists): move ``βᵢ``
+        - if right adjacent is easier (or only right exists): move ``βᵢ₊₁``
+        - pinned endpoints ``β₀=0`` / ``β_{T-1}=1`` are never moved
 
-        Endpoints stay pinned at ``0`` and ``1``. No-op if every edge had zero
-        attempts. Schedule Adam state is left unchanged (``β`` is not trained
-        by reverse KL).
+        Then blend toward the edge midpoint with ``schedule_eta``::
+
+            β ← (1 - η) β + η · (βᵢ + βᵢ₊₁) / 2
+
+        No-op if there is no free interior ``β`` (``n_levels < 3``) or every
+        edge had zero attempts. Schedule Adam state is left unchanged.
         """
+        if self.n_levels < 3:
+            return state
+
         attempts = state.jump_attempts
         accepts = state.jump_accepts
         if not bool(jnp.any(attempts > 0)):
             return state
 
-        rates = accepts / jnp.maximum(attempts, 1)
-        rates = jnp.where(attempts > 0, rates, jnp.inf)
-        worst = jnp.argmin(rates)
+        raw_rates = accepts / jnp.maximum(attempts, 1)
+        # For picking the worst edge, ignore unattempted edges.
+        worst_rates = jnp.where(attempts > 0, raw_rates, jnp.inf)
+        worst = jnp.argmin(worst_rates)
+        n_edges = self.n_edges
+
+        # For side choice, unattempted / missing neighbors are not "easy".
+        side_rates = jnp.where(attempts > 0, raw_rates, -jnp.inf)
+        left_ar = jnp.where(worst > 0, side_rates[worst - 1], -jnp.inf)
+        right_ar = jnp.where(worst < n_edges - 1, side_rates[worst + 1], -jnp.inf)
+
+        # Boundary edges force the only legal free endpoint.
+        move_idx = jnp.where(
+            worst == 0,
+            worst + 1,
+            jnp.where(
+                worst == n_edges - 1,
+                worst,
+                jnp.where(left_ar >= right_ar, worst, worst + 1),
+            ),
+        )
 
         betas = betas_from_logits(state.schedule.params)
         mid = 0.5 * (betas[worst] + betas[worst + 1])
-        # Free endpoint of the bad edge: right if worst is 0→1, else left.
-        move_idx = jnp.where(worst == 0, worst + 1, worst)
-        betas = betas.at[move_idx].set(mid)
+        eta = jnp.asarray(self.schedule_eta, dtype=betas.dtype)
+        blended = (1.0 - eta) * betas[move_idx] + eta * mid
+        betas = betas.at[move_idx].set(blended)
         logits = logits_from_betas(betas)
         return replace(
             state,

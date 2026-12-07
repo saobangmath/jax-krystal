@@ -23,5 +23,8 @@ DEFAULT_LEARN_STEPS = 1
 # Occupancy → λ update: log λ ← log λ − η log(n_i / N).
 DEFAULT_ETA = 1.0
 
+# Schedule tune: β ← (1 − schedule_η) β + schedule_η · midpoint on the worst edge.
+DEFAULT_SCHEDULE_ETA = 0.2
+
 # Pseudocount added to visit counts before normalizing (avoids log 0).
 OCCUPANCY_PSEUDOCOUNT = 1e-3

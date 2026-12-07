@@ -134,11 +134,15 @@ def test_learn_flow_runs_when_particles_at_level_zero():
     assert jnp.allclose(state.schedule.params, logits_before)
 
 
+def _blended(old, mid, eta: float):
+    return (1.0 - eta) * old + eta * mid
+
+
 def test_tune_schedule_shrinks_worst_edge():
     pipe = _tiny_pipeline(n_levels=4, n_inner=2)
     key = random.PRNGKey(0)
     state = pipe.init_state(random.PRNGKey(1), random.normal(key, (8, 2)))
-    # Fabricate AR: edge 2 → 3 is worst.
+    # Fabricate AR: edge 2 → 3 is worst (last edge → must move β₂).
     state = replace(
         state,
         jump_attempts=jnp.array([10, 10, 10], dtype=jnp.int32),
@@ -148,10 +152,10 @@ def test_tune_schedule_shrinks_worst_edge():
     assert jnp.allclose(betas_before, jnp.linspace(0.0, 1.0, 4))
     state = pipe.tune_schedule(state)
     betas_after = Pipeline.betas(state)
-    # Move β₂ toward midpoint of [β₂, β₃] → gap 2→3 halves; endpoints fixed.
+    mid = 0.5 * (betas_before[2] + betas_before[3])
     assert jnp.isclose(betas_after[0], 0.0)
     assert jnp.isclose(betas_after[-1], 1.0)
-    assert jnp.isclose(betas_after[2], 0.5 * (betas_before[2] + betas_before[3]))
+    assert jnp.isclose(betas_after[2], _blended(betas_before[2], mid, pipe.schedule_eta))
     assert betas_after[3] - betas_after[2] < betas_before[3] - betas_before[2]
     assert jnp.all(jnp.diff(betas_after) > 0.0)
 
@@ -167,10 +171,42 @@ def test_tune_schedule_moves_beta1_when_worst_is_first_edge():
     betas_before = Pipeline.betas(state)
     state = pipe.tune_schedule(state)
     betas_after = Pipeline.betas(state)
-    # Cannot move β₀; move β₁ down to midpoint of [β₀, β₁].
+    mid = 0.5 * (betas_before[0] + betas_before[1])
+    # Cannot move β₀; blend β₁ toward midpoint of [β₀, β₁].
     assert jnp.isclose(betas_after[0], 0.0)
-    assert jnp.isclose(betas_after[1], 0.5 * (betas_before[0] + betas_before[1]))
+    assert jnp.isclose(betas_after[1], _blended(betas_before[1], mid, pipe.schedule_eta))
     assert jnp.isclose(betas_after[2], 1.0)
+
+
+def test_tune_schedule_chooses_side_from_adjacent_ars():
+    """Interior worst edge: widen the easier adjacent neighbor."""
+    pipe = _tiny_pipeline(n_levels=5, n_inner=2)
+    state = pipe.init_state(random.PRNGKey(0), random.normal(random.PRNGKey(1), (8, 2)))
+    betas_before = Pipeline.betas(state)
+    mid = 0.5 * (betas_before[1] + betas_before[2])
+    eta = pipe.schedule_eta
+
+    # Worst = edge 1→2. Left adj 0→1 easier than right 2→3 → move β₁ up.
+    state_left = replace(
+        state,
+        jump_attempts=jnp.array([10, 10, 10, 10], dtype=jnp.int32),
+        jump_accepts=jnp.array([9, 1, 2, 5], dtype=jnp.int32),
+    )
+    out = pipe.tune_schedule(state_left)
+    betas = Pipeline.betas(out)
+    assert jnp.isclose(betas[1], _blended(betas_before[1], mid, eta))
+    assert jnp.isclose(betas[2], betas_before[2])
+
+    # Same worst edge; right adj easier → move β₂ down.
+    state_right = replace(
+        state,
+        jump_attempts=jnp.array([10, 10, 10, 10], dtype=jnp.int32),
+        jump_accepts=jnp.array([2, 1, 9, 5], dtype=jnp.int32),
+    )
+    out = pipe.tune_schedule(state_right)
+    betas = Pipeline.betas(out)
+    assert jnp.isclose(betas[1], betas_before[1])
+    assert jnp.isclose(betas[2], _blended(betas_before[2], mid, eta))
 
 
 def test_step_and_short_run_smoke():

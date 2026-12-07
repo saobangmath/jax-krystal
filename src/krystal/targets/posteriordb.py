@@ -63,8 +63,13 @@ class PosteriorTarget:
     description: str
     data: Mapping[str, Any]
 
-    def make_bridge(self, n_levels: int, easy_scale: float = 1.0):
-        """Geometric bridge ``(1-β) log π₀ + β log π`` with ``π₀ = N(0, s²I)``."""
+    def make_bridge(self, n_levels: int | None = None, easy_scale: float = 1.0):
+        """Geometric bridge ``(1-β) log π₀ + β log π`` with ``π₀ = N(0, s²I)``.
+
+        Returns ``log_prob(beta, x)`` for the pipeline's learnable schedule.
+        ``n_levels`` is accepted for call-site compatibility and ignored.
+        """
+        del n_levels
 
         def easy_log_prob(x: Array) -> Array:
             dim = x.shape[-1]
@@ -73,8 +78,7 @@ class PosteriorTarget:
                 + jnp.sum((x / easy_scale) ** 2, axis=-1)
             )
 
-        def log_prob(level, x: Array) -> Array:
-            beta = level / max(n_levels - 1, 1)
+        def log_prob(beta, x: Array) -> Array:
             return (1.0 - beta) * easy_log_prob(x) + beta * self.log_prob(x)
 
         return log_prob
