@@ -34,7 +34,7 @@ def test_log_prob_shapes(pdb, name: str):
 
 def test_bridge_and_reference_samples(pdb):
     target = load_target("sblrc-blr", pdb=pdb)
-    log_prob = target.make_bridge(5)
+    log_prob = target.make_bridge()
     x = jnp.zeros((3, target.dim))
     assert log_prob(0.0, x).shape == (3,)
     assert log_prob(1.0, x).shape == (3,)

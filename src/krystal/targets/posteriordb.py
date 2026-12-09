@@ -63,13 +63,12 @@ class PosteriorTarget:
     description: str
     data: Mapping[str, Any]
 
-    def make_bridge(self, n_levels: int | None = None, easy_scale: float = 1.0):
+    def make_bridge(self, easy_scale: float = 1.0):
         """Geometric bridge ``(1-β) log π₀ + β log π`` with ``π₀ = N(0, s²I)``.
 
         Returns ``log_prob(beta, x)`` for the pipeline's learnable schedule.
-        ``n_levels`` is accepted for call-site compatibility and ignored.
+        Ladder length stays on ``Pipeline``; this density only depends on ``beta``.
         """
-        del n_levels
 
         def easy_log_prob(x: Array) -> Array:
             dim = x.shape[-1]
