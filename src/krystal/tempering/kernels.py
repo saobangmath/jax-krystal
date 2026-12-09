@@ -40,9 +40,10 @@ def rw_metropolis(
     def one_step(x: Array, step_key: Key) -> tuple[Array, None]:
         noise_key, accept_key = random.split(step_key)
         proposal = x + scale * (chol @ random.normal(noise_key, x.shape))
+        beta = sweep.betas[level]
         log_alpha = (
-            ctx.log_prob(level, proposal[None, :])[0]
-            - ctx.log_prob(level, x[None, :])[0]
+            ctx.log_prob(beta, proposal[None, :])[0]
+            - ctx.log_prob(beta, x[None, :])[0]
         )
         accept = jnp.log(random.uniform(accept_key)) < log_alpha
         return jnp.where(accept, proposal, x), None
@@ -91,9 +92,9 @@ def ladder_jump(
 
     log_alpha = (
         sweep.log_lambda[target]
-        + ctx.log_prob(target, y[None, :])[0]
+        + ctx.log_prob(sweep.betas[target], y[None, :])[0]
         - sweep.log_lambda[level]
-        - ctx.log_prob(level, x[None, :])[0]
+        - ctx.log_prob(sweep.betas[level], x[None, :])[0]
         + log_det
     )
     attempted = ~off_ladder
