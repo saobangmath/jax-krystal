@@ -58,7 +58,12 @@ from krystal.tempering.constants import (
     OCCUPANCY_PSEUDOCOUNT,
 )
 from krystal.tempering.context import LogProbFn, STContext, SweepInputs
-from krystal.tempering.kernels import st_sweep
+from krystal.tempering.kernels import refresh_level0, st_sweep
+from krystal.tempering.regeneration import (
+    RegenerativeCollect,
+    last_level0_index,
+    retained_mask,
+)
 from krystal.tempering.schedules import betas_from_logits, logits_from_betas
 from krystal.tempering.state import LocalCovState, PipelineState, Trainable
 from krystal.transport.base import Transformation
@@ -469,6 +474,66 @@ class Pipeline:
         state = self.tune_schedule(state)
         state = self.learn_flow(state, progress=progress)
         return state
+
+    def collect_regenerative(
+        self,
+        state: PipelineState,
+        key: Key,
+        *,
+        n_sweeps: int | None = None,
+        reference_scale: float = 1.0,
+    ) -> RegenerativeCollect:
+        """Run each particle for a fixed number of sweeps and cut at level 0.
+
+        Particles are the parallel chains. Flows, ``λ``, ``β``, and ``local_cov``
+        stay frozen. Every chain is restarted at level 0. At the start of each
+        sweep, a particle sitting at level 0 is regenerated: ``x`` is redrawn
+        from ``N(0, reference_scale² I)`` and its direction is set to ``+1``.
+        That state is recorded, then one ST sweep runs.
+
+        The recorded trace has one entry per sweep. Each chain keeps the
+        inclusive prefix up through its last level-0 entry and drops the
+        unfinished tail (the question-strategy cut). A chain that never
+        records level 0 contributes no samples.
+        """
+        if reference_scale < 0.0:
+            raise ValueError("reference_scale must be >= 0")
+        n_sweeps = self.n_inner if n_sweeps is None else n_sweeps
+        if n_sweeps < 1:
+            raise ValueError("n_sweeps must be >= 1")
+        n_chains, dim = state.x.shape
+        dtype = state.x.dtype
+        ctx = self._st_context()
+        sweep = self._sweep_inputs(
+            state.flows, state.log_lambda, state.schedule, state.local_cov.cov
+        )
+        x = jnp.zeros((n_chains, dim), dtype=dtype)
+        levels = jnp.zeros(n_chains, dtype=jnp.int32)
+        directions = jnp.ones(n_chains, dtype=jnp.int32)
+
+        def one_sweep(carry, _):
+            key, x, levels, directions = carry
+            key, x, directions = refresh_level0(
+                key, x, levels, directions, reference_scale
+            )
+            snapshot = (x, levels)
+            key, x, levels, directions, _, _, _ = st_sweep(
+                key, x, levels, directions, ctx, sweep
+            )
+            return (key, x, levels, directions), snapshot
+
+        _, (xs, level_trace) = lax.scan(
+            one_sweep, (key, x, levels, directions), None, length=n_sweeps
+        )
+        # scan stacks time first: (n_sweeps, n_chains, ...).
+        xs = jnp.swapaxes(xs, 0, 1)
+        level_trace = jnp.swapaxes(level_trace, 0, 1)
+        return RegenerativeCollect(
+            x=xs,
+            levels=level_trace,
+            retained=retained_mask(level_trace),
+            last_level0=last_level0_index(level_trace),
+        )
 
     def run(
         self,
