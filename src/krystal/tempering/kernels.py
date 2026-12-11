@@ -113,6 +113,27 @@ def ladder_jump(
     )
 
 
+def refresh_level0(
+    key: Key,
+    x: Array,
+    levels: Array,
+    directions: Array,
+    scale: float,
+) -> tuple[Key, Array, Array]:
+    """Regenerate every particle currently at level 0.
+
+    Those particles are replaced by an independent ``N(0, scale² I)`` draw and
+    their lift direction is set to ``+1``. Other particles are unchanged.
+    ``x`` has shape ``(n, dim)``.
+    """
+    key, sub = random.split(key)
+    draw = scale * random.normal(sub, x.shape, dtype=x.dtype)
+    at_zero = levels == 0
+    x = jnp.where(at_zero[:, None], draw, x)
+    directions = jnp.where(at_zero, jnp.ones_like(directions), directions)
+    return key, x, directions
+
+
 def st_sweep(
     key: Key,
     x: Array,
