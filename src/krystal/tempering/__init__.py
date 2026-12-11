@@ -2,7 +2,6 @@
 
 from krystal.tempering.context import STContext, SweepInputs
 from krystal.tempering.pipeline import Pipeline
-from krystal.tempering.regeneration import RegenerativeCollect
 from krystal.tempering.schedules import (
     betas_from_logits,
     geometric,
@@ -15,7 +14,6 @@ __all__ = [
     "LocalCovState",
     "Pipeline",
     "PipelineState",
-    "RegenerativeCollect",
     "STContext",
     "SweepInputs",
     "Trainable",

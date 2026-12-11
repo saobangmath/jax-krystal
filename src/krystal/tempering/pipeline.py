@@ -59,11 +59,7 @@ from krystal.tempering.constants import (
 )
 from krystal.tempering.context import LogProbFn, STContext, SweepInputs
 from krystal.tempering.kernels import refresh_level0, st_sweep
-from krystal.tempering.regeneration import (
-    RegenerativeCollect,
-    last_level0_index,
-    retained_mask,
-)
+from krystal.tempering.regeneration import retained_mask
 from krystal.tempering.schedules import betas_from_logits, logits_from_betas
 from krystal.tempering.state import LocalCovState, PipelineState, Trainable
 from krystal.transport.base import Transformation
@@ -482,19 +478,15 @@ class Pipeline:
         *,
         n_sweeps: int | None = None,
         reference_scale: float = 1.0,
-    ) -> RegenerativeCollect:
-        """Run each particle for a fixed number of sweeps and cut at level 0.
+    ) -> tuple[Array, Array]:
+        """Run one chain per particle and return the steps kept by ``retained_mask``.
 
-        Particles are the parallel chains. Flows, ``λ``, ``β``, and ``local_cov``
-        stay frozen. Every chain is restarted at level 0. At the start of each
-        sweep, a particle sitting at level 0 is regenerated: ``x`` is redrawn
-        from ``N(0, reference_scale² I)`` and its direction is set to ``+1``.
-        That state is recorded, then one ST sweep runs.
+        Flows, ``λ``, ``β``, and local covariance stay frozen. Each chain
+        restarts at level 0. When a chain is at level 0, ``x`` is redrawn from
+        ``N(0, reference_scale² I)`` and the direction is set to ``+1`` before
+        that state is stored. Steps after the last level-0 visit are dropped.
 
-        The recorded trace has one entry per sweep. Each chain keeps the
-        inclusive prefix up through its last level-0 entry and drops the
-        unfinished tail (the question-strategy cut). A chain that never
-        records level 0 contributes no samples.
+        Returns ``(x, levels)`` with shapes ``(n_kept, dim)`` and ``(n_kept,)``.
         """
         if reference_scale < 0.0:
             raise ValueError("reference_scale must be >= 0")
@@ -502,12 +494,11 @@ class Pipeline:
         if n_sweeps < 1:
             raise ValueError("n_sweeps must be >= 1")
         n_chains, dim = state.x.shape
-        dtype = state.x.dtype
         ctx = self._st_context()
         sweep = self._sweep_inputs(
             state.flows, state.log_lambda, state.schedule, state.local_cov.cov
         )
-        x = jnp.zeros((n_chains, dim), dtype=dtype)
+        x = jnp.zeros((n_chains, dim), dtype=state.x.dtype)
         levels = jnp.zeros(n_chains, dtype=jnp.int32)
         directions = jnp.ones(n_chains, dtype=jnp.int32)
 
@@ -516,24 +507,19 @@ class Pipeline:
             key, x, directions = refresh_level0(
                 key, x, levels, directions, reference_scale
             )
-            snapshot = (x, levels)
+            recorded = (x, levels)
             key, x, levels, directions, _, _, _ = st_sweep(
                 key, x, levels, directions, ctx, sweep
             )
-            return (key, x, levels, directions), snapshot
+            return (key, x, levels, directions), recorded
 
         _, (xs, level_trace) = lax.scan(
             one_sweep, (key, x, levels, directions), None, length=n_sweeps
         )
-        # scan stacks time first: (n_sweeps, n_chains, ...).
         xs = jnp.swapaxes(xs, 0, 1)
         level_trace = jnp.swapaxes(level_trace, 0, 1)
-        return RegenerativeCollect(
-            x=xs,
-            levels=level_trace,
-            retained=retained_mask(level_trace),
-            last_level0=last_level0_index(level_trace),
-        )
+        mask = retained_mask(level_trace)
+        return xs[mask], level_trace[mask]
 
     def run(
         self,
